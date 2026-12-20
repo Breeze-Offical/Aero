@@ -1,0 +1,205 @@
+#!/bin/sh
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+set -f
+
+echo "Velocity"
+echo "Aero Kernel $(uname -r 2>/dev/null || echo unknown)"
+echo "Starting system..."
+
+MOUNT_BIN="${VELOCITY_INIT_MOUNT:-mount}"
+UMOUNT_BIN="${VELOCITY_INIT_UMOUNT:-umount}"
+BUSYBOX_BIN="${VELOCITY_INIT_BUSYBOX:-/bin/busybox}"
+CMDLINE_FILE="${VELOCITY_INIT_CMDLINE_FILE:-/proc/cmdline}"
+CONSOLE_MODE="$(cat /etc/velocity-console-mode 2>/dev/null || echo development)"
+
+startup_error() {
+    echo "Velocity startup error: $*" >&2
+    if [ "$CONSOLE_MODE" = development ] && [ -x /bin/sh ]; then
+        exec /bin/sh
+    fi
+    exit 1
+}
+
+"$MOUNT_BIN" -t devtmpfs devtmpfs /dev >/dev/null 2>&1 ||
+    startup_error "could not mount /dev"
+"$MOUNT_BIN" -t proc proc /proc >/dev/null 2>&1 ||
+    startup_error "could not mount /proc"
+"$MOUNT_BIN" -t sysfs sysfs /sys >/dev/null 2>&1 ||
+    echo "Velocity startup warning: could not mount /sys" >&2
+
+root_spec=
+root_fstype=ext4
+root_flags=
+root_wait=0
+new_init=/sbin/init
+while IFS= read -r cmdline_line || [ -n "$cmdline_line" ]; do
+    # The kernel command line is a whitespace-separated token list.
+    # shellcheck disable=SC2086
+    for argument in $cmdline_line; do
+        case "$argument" in
+            root=*) root_spec="${argument#root=}" ;;
+            rootfstype=*) root_fstype="${argument#rootfstype=}" ;;
+            rootflags=*) root_flags="${argument#rootflags=}" ;;
+            rootwait) root_wait=30 ;;
+            rootwait=*) root_wait="${argument#rootwait=}" ;;
+            aero.rootwait=*) root_wait="${argument#aero.rootwait=}" ;;
+            init=*) new_init="${argument#init=}" ;;
+        esac
+    done
+done < "$CMDLINE_FILE"
+
+if [ -n "$root_spec" ]; then
+    case "$root_wait" in
+        ''|*[!0-9]*)
+            startup_error "rootwait must be an integer number of seconds"
+            ;;
+    esac
+    [ "$root_wait" -le 300 ] ||
+        startup_error "rootwait exceeds the 300 second safety limit"
+    case "$root_fstype" in
+        ''|*[!A-Za-z0-9_.+-]*)
+            startup_error "invalid rootfstype"
+            ;;
+    esac
+    case "$root_flags" in
+        *[!A-Za-z0-9_.:,=+-]*)
+            startup_error "invalid rootflags"
+            ;;
+    esac
+    case "$new_init" in
+        /*)
+            case "$new_init" in
+                *..*|*//*|*[!A-Za-z0-9_./+-]*)
+                    startup_error "unsafe init path"
+                    ;;
+            esac
+            ;;
+        *)
+            startup_error "init path must be absolute"
+            ;;
+    esac
+
+    if [ ! -x /sys/bus ]; then
+        "$MOUNT_BIN" -t sysfs sysfs /sys >/dev/null 2>&1 ||
+            startup_error "sysfs is required for persistent-root discovery"
+    fi
+
+    if [ ! -r /etc/velocity-early-modules ]; then
+        startup_error "early module list is missing for persistent-root boot"
+    fi
+    while IFS= read -r module || [ -n "$module" ]; do
+        [ -n "$module" ] || continue
+        case "$module" in
+            *[!A-Za-z0-9_.+-]*)
+                startup_error "invalid early module name: $module"
+                ;;
+        esac
+        /sbin/modprobe -v "$module" ||
+            startup_error "could not load early module: $module"
+        echo "Velocity early module request completed: $module"
+    done < /etc/velocity-early-modules
+    echo "Velocity block devices visible: $(ls -1 /sys/block 2>/dev/null || echo none)"
+
+    resolve_root_device() {
+        case "$root_spec" in
+            /dev/*)
+                case "$root_spec" in
+                    *..*|*//*|*[!A-Za-z0-9/_.-]*)
+                        startup_error "unsafe root device path"
+                        ;;
+                esac
+                [ -b "$root_spec" ] && printf '%s\n' "$root_spec"
+                return
+                ;;
+            UUID=*)
+                root_kind=UUID
+                root_value="${root_spec#UUID=}"
+                ;;
+            LABEL=*)
+                root_kind=LABEL
+                root_value="${root_spec#LABEL=}"
+                ;;
+            *)
+                startup_error "root must be a /dev path, UUID=, or LABEL="
+                ;;
+        esac
+        case "$root_value" in
+            ''|*[!A-Za-z0-9_.+-]*)
+                startup_error "invalid root $root_kind value"
+                ;;
+        esac
+        set +f
+        for candidate in /dev/vd[a-z]* /dev/sd[a-z]* /dev/nvme*n*p* /dev/mmcblk*p*; do
+            [ -b "$candidate" ] || continue
+            probe="$("$BUSYBOX_BIN" blkid "$candidate" 2>/dev/null)" || continue
+            case "$probe" in
+                *"$root_kind=\"$root_value\""*)
+                    printf '%s\n' "$candidate"
+                    return
+                    ;;
+            esac
+        done
+        set -f
+    }
+
+    root_device=
+    elapsed=0
+    while [ "$elapsed" -le "$root_wait" ]; do
+        root_device="$(resolve_root_device)"
+        [ -n "$root_device" ] && break
+        [ "$elapsed" -lt "$root_wait" ] || break
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    if [ -z "$root_device" ]; then
+        echo "Velocity root discovery diagnostics:"
+        set +f
+        for candidate in /dev/vd[a-z]* /dev/sd[a-z]* /dev/nvme*n*p* /dev/mmcblk*p*; do
+            [ -b "$candidate" ] || continue
+            echo "Velocity block candidate: $candidate"
+            "$BUSYBOX_BIN" blkid "$candidate" 2>&1
+        done
+        set -f
+        startup_error "could not discover persistent root '$root_spec' after ${elapsed}s"
+    fi
+
+    new_root=/newroot
+    mkdir -p "$new_root" || startup_error "could not create new-root mountpoint"
+    if [ -n "$root_flags" ]; then
+        "$MOUNT_BIN" -t "$root_fstype" -o "$root_flags" "$root_device" "$new_root" ||
+            startup_error "could not mount $root_device as $root_fstype"
+    else
+        "$MOUNT_BIN" -t "$root_fstype" "$root_device" "$new_root" ||
+            startup_error "could not mount $root_device as $root_fstype"
+    fi
+    [ -x "$new_root$new_init" ] ||
+        startup_error "persistent root does not contain executable $new_init"
+    for mountpoint in dev proc sys; do
+        mkdir -p "$new_root/$mountpoint" ||
+            startup_error "could not create persistent-root /$mountpoint"
+    done
+
+    moved_mounts=
+    for mountpoint in dev proc sys; do
+        "$MOUNT_BIN" -o move "/$mountpoint" "$new_root/$mountpoint" || {
+            for rollback in $moved_mounts; do
+                "$MOUNT_BIN" -o move "$new_root/$rollback" "/$rollback" ||
+                    echo "Velocity startup error: could not roll back /$rollback mount" >&2
+            done
+            "$UMOUNT_BIN" "$new_root" >/dev/null 2>&1 || true
+            startup_error "could not move /$mountpoint into persistent root"
+        }
+        moved_mounts="$moved_mounts $mountpoint"
+    done
+
+    echo "Velocity persistent root mounted from $root_spec ($root_device, $root_fstype)"
+    exec "$BUSYBOX_BIN" switch_root -c /dev/console "$new_root" "$new_init"
+fi
+
+if [ -x "$BUSYBOX_BIN" ]; then
+    exec "$BUSYBOX_BIN" init
+fi
+
+startup_error "BusyBox init is unavailable"

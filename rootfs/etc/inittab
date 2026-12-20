@@ -1,0 +1,4 @@
+::sysinit:/bin/hostname -F /etc/hostname
+::sysinit:/etc/boot-banner
+::ctrlaltdel:/bin/reboot
+::shutdown:/bin/umount -a -r

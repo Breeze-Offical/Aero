@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "policy": {
+    "default_classification": "unreviewed",
+    "redistribution": "deny unless the exact file, source, checksum, license, and redistribution evidence are approved",
+    "missing_optional_firmware": "report as unavailable; do not fail a development build",
+    "release_readiness": "blocked until every release-scope hardware target and its required firmware are verified"
+  },
+  "hardware_targets": [
+    {
+      "name": "qemu-q35-virtio",
+      "kind": "virtual",
+      "release_scope": false,
+      "status": "verified",
+      "hardware_ids": [],
+      "device_models": [
+        "QEMU q35",
+        "VirtIO block",
+        "VirtIO network",
+        "VirtIO graphics"
+      ],
+      "required_firmware": [],
+      "evidence": "The checked-in QEMU runtime tests and artifact firmware request inventory were inspected. No firmware requests were associated with the VirtIO devices in this QEMU test scope."
+    },
+    {
+      "name": "reported-hp-laptop",
+      "kind": "physical",
+      "release_scope": true,
+      "status": "verified",
+      "hardware_ids": [],
+      "device_models": [
+        "Previously established HP physical hardware test: Intel Core i7-6500U-class laptop"
+      ],
+      "required_firmware": "undetermined",
+      "evidence": "The prior HP physical hardware compatibility test is established in retained audit records: successful boot and RAM, PCI/USB, Synaptics touchpad, DRM/display-connector, and network-interface observations were reported. Raw logs and exact PCI/USB IDs are not retained in the repository; those missing identifiers must not be inferred. Firmware requirements remain undetermined until evidence-based classification."
+    },
+    {
+      "name": "linux-cfg80211-regulatory-database",
+      "kind": "capability",
+      "release_scope": false,
+      "status": "verified",
+      "hardware_ids": [],
+      "device_models": [],
+      "capabilities": [
+        "Linux cfg80211 signed regulatory database for Wi-Fi regulatory-domain operation"
+      ],
+      "required_firmware": [
+        "regulatory.db",
+        "regulatory.db.p7s"
+      ],
+      "evidence": "The pinned Linux 6.18.65 source requests both files and enables signed regulatory database verification. The official wireless-regdb 2026.09.03 source archive has a verified ISC license; both files' SHA-256 values are pinned in this policy, and the signature verifies against the wens certificate embedded in the pinned kernel source."
+    }
+  ],
+  "firmware": [
+    {
+      "path": "regulatory.db",
+      "classification": "required",
+      "targets": [
+        "linux-cfg80211-regulatory-database"
+      ],
+      "source": "https://mirrors.edge.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz",
+      "sha256": "7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641",
+      "license": "ISC",
+      "redistribution_approved": true,
+      "redistribution_evidence": "The official wireless-regdb 2026.09.03 source archive (SHA-256 b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d) includes the ISC grant (LICENSE SHA-256 678b0df753c86198fc496d1f1033429bbd57f101472132ee7eaaf9f5e0a7fae1). The database is the upstream signed file, and its detached signature is verified against the pinned kernel source's embedded wens trust certificate."
+    },
+    {
+      "path": "regulatory.db.p7s",
+      "classification": "required",
+      "targets": [
+        "linux-cfg80211-regulatory-database"
+      ],
+      "source": "https://mirrors.edge.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz",
+      "sha256": "50332f0db09b8bcc719235ec4985c27377f2cc2f42abb7b5dcf951866c5a888a",
+      "license": "ISC",
+      "redistribution_approved": true,
+      "redistribution_evidence": "The official wireless-regdb 2026.09.03 source archive (SHA-256 b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d) includes the ISC grant (LICENSE SHA-256 678b0df753c86198fc496d1f1033429bbd57f101472132ee7eaaf9f5e0a7fae1). This upstream detached signature is retained unchanged and cryptographically verified against the pinned kernel source's embedded wens trust certificate."
+    }
+  ]
+}

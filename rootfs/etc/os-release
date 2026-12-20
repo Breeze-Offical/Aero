@@ -1,0 +1,12 @@
+NAME="Velocity"
+PRETTY_NAME="Velocity"
+ID=velocity
+ID_LIKE=linux
+VERSION="0.1.0"
+VERSION_ID="0.1.0"
+VARIANT="Velocity"
+VARIANT_ID=velocity
+ANSI_COLOR="36"
+HOME_URL="https://github.com/Breeze-Offical/Aero"
+SUPPORT_URL="https://github.com/Breeze-Offical/Aero/issues"
+BUG_REPORT_URL="https://github.com/Breeze-Offical/Aero/issues"

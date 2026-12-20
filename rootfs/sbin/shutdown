@@ -1,0 +1,17 @@
+#!/bin/sh
+
+case "$1" in
+    -r)
+        exec /bin/reboot
+        ;;
+    -h)
+        exec /bin/halt
+        ;;
+    -P)
+        exec /bin/poweroff
+        ;;
+    *)
+        echo "Velocity shutdown: usage: shutdown {-r|-h|-P} now" >&2
+        exit 1
+        ;;
+esac

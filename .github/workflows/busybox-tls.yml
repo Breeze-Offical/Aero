@@ -1,0 +1,160 @@
+name: Velocity BusyBox HTTPS Safety Regression
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/busybox-tls.yml"
+      - "busybox/**"
+      - "configs/busybox-1.37.0.config"
+      - "scripts/configure-busybox.sh"
+      - "tests/test_busybox_build.py"
+      - "tests/https/test_busybox_https_policy.py"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/busybox-tls.yml"
+      - "busybox/**"
+      - "configs/busybox-1.37.0.config"
+      - "scripts/configure-busybox.sh"
+      - "tests/test_busybox_build.py"
+      - "tests/https/test_busybox_https_policy.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  velocity-busybox-tests:
+    name: Build Velocity BusyBox 1.37.0 and test HTTPS policy
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      VELOCITY_BUSYBOX_VERSION: 1.37.0
+      VELOCITY_BUSYBOX_SHA256: 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
+
+    steps:
+      - name: Checkout Velocity source
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            binutils \
+            bzip2 \
+            libc6-dev \
+            patch \
+            python3
+
+      - name: Record build dependency versions
+        run: |
+          dpkg-query -W -f='${binary:Package}=${Version}\n' \
+            build-essential binutils bzip2 libc6-dev patch python3 \
+            | LC_ALL=C sort > "$RUNNER_TEMP/aero-build-busybox-dependencies.txt"
+          {
+            gcc --version | head -n 1
+            make --version | head -n 1
+            patch --version | head -n 1
+            python3 --version
+          } > "$RUNNER_TEMP/aero-build-busybox-toolchain.txt"
+
+      - name: Verify static libc dependencies
+        run: |
+          for lib in libm.a libresolv.a; do
+            path="$(gcc -print-file-name="$lib")"
+            test -f "$path" || {
+              echo "Missing static dependency: $lib ($path)" >&2
+              exit 1
+            }
+          done
+
+      - name: Fetch and verify upstream BusyBox 1.37.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/busybox"
+          curl --fail --location --silent --show-error \
+            "https://busybox.net/downloads/busybox-${VELOCITY_BUSYBOX_VERSION}.tar.bz2" \
+            --output "$RUNNER_TEMP/busybox.tar.bz2"
+          echo "${VELOCITY_BUSYBOX_SHA256}  $RUNNER_TEMP/busybox.tar.bz2" \
+            | sha256sum --check
+          tar -xjf "$RUNNER_TEMP/busybox.tar.bz2" \
+            --strip-components=1 -C "$RUNNER_TEMP/busybox"
+
+      - name: Apply Aero BusyBox patches and configuration
+        run: |
+          patch --directory="$RUNNER_TEMP/busybox" -p1 \
+            < busybox/patches/0001-tls-use-bounded-key-block-and-safe-wget-timeout.patch
+          scripts/configure-busybox.sh \
+            "$RUNNER_TEMP/busybox" \
+            "configs/busybox-${VELOCITY_BUSYBOX_VERSION}.config"
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            --exclude=.git -cf - -C "$RUNNER_TEMP/busybox" . \
+            | gzip -n > "$RUNNER_TEMP/velocity-busybox-patched-source.tar.gz"
+
+      - name: Extract patched BusyBox source for tests
+        run: |
+          if [[ -e "$RUNNER_TEMP/busybox-kconfig-test-source" ]]; then
+            echo "ERROR: refusing to reuse BusyBox Kconfig test directory" >&2
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/busybox-kconfig-test-source"
+          tar -xzf "$RUNNER_TEMP/velocity-busybox-patched-source.tar.gz" \
+            -C "$RUNNER_TEMP/busybox-kconfig-test-source"
+          test -x "$RUNNER_TEMP/busybox-kconfig-test-source/scripts/kconfig/conf"
+
+      - name: Test Velocity BusyBox build configuration
+        env:
+          VELOCITY_BUSYBOX_SOURCE_DIR: ${{ runner.temp }}/busybox-kconfig-test-source
+        run: |
+          python3 -m unittest discover -s tests -p 'test_busybox_build.py' -v
+
+      - name: Build static Velocity BusyBox without HTTPS
+        run: |
+          make -C "$RUNNER_TEMP/busybox" -j2
+          test -x "$RUNNER_TEMP/busybox/busybox"
+          command -v readelf >/dev/null
+          program_headers="$(readelf -l "$RUNNER_TEMP/busybox/busybox")"
+          if grep -q 'INTERP' <<< "$program_headers"; then
+            echo "ERROR: BusyBox has a dynamic ELF interpreter" >&2
+            exit 1
+          fi
+
+      - name: Run Velocity HTTP and fail-closed HTTPS regression tests
+        run: |
+          python3 tests/https/test_busybox_https_policy.py \
+            --busybox "$RUNNER_TEMP/busybox/busybox"
+
+      - name: Generate BusyBox SHA-256 checksum
+        run: |
+          cd "$RUNNER_TEMP/busybox"
+          sha256sum busybox > velocity-busybox.sha256
+
+      - name: Generate compliance bundle
+        run: |
+          python3 scripts/generate_compliance_bundle.py \
+            --project-root "$GITHUB_WORKSPACE" \
+            --output-dir "$RUNNER_TEMP/busybox/compliance" \
+            --profile busybox \
+            --busybox-source-archive "$RUNNER_TEMP/velocity-busybox-patched-source.tar.gz" \
+            --busybox-upstream-archive "$RUNNER_TEMP/busybox.tar.bz2" \
+            --busybox-version "$VELOCITY_BUSYBOX_VERSION" \
+            --busybox-upstream-sha256 "$VELOCITY_BUSYBOX_SHA256"
+
+      - name: Upload Velocity static BusyBox artifact
+        # actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: velocity-busybox-1.37.0-static
+          path: |
+            ${{ runner.temp }}/busybox/busybox
+            ${{ runner.temp }}/busybox/velocity-busybox.sha256
+            ${{ runner.temp }}/busybox/compliance/**
+            ${{ runner.temp }}/aero-build-busybox-dependencies.txt
+            ${{ runner.temp }}/aero-build-busybox-toolchain.txt
+          retention-days: 14
