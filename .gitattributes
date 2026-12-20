@@ -1,0 +1,2 @@
+third_party/wireless-regdb-2026.09.03/LICENSE whitespace=-blank-at-eof
+busybox/patches/*.patch whitespace=-trailing-space,-space-before-tab

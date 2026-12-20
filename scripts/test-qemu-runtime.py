@@ -1,0 +1,1287 @@
+#!/usr/bin/env python3
+"""Run an Aero Kernel artifact through an isolated QEMU runtime suite."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import os
+from pathlib import Path
+from pathlib import PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+from artifact_packaging import (
+    normalize_archive_path,
+    parse_checksum_manifest,
+    validate_tar_members,
+)
+from validate_module_dependencies import is_module_path
+from module_staging import ModuleStagingError, module_basename, select_module_paths
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+def _aero_test_root() -> Path:
+    if os.environ.get("AERO_TEST_ROOT"):
+        return Path(os.environ["AERO_TEST_ROOT"]).expanduser().resolve()
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    data_home = Path(xdg_data_home).expanduser() if xdg_data_home else Path.home() / ".local/share"
+    return (data_home / "aero/testing").resolve()
+
+AERO_TESTING_ROOT = _aero_test_root()
+AERO_ARTIFACT = AERO_TESTING_ROOT / "aero-kernel-x86_64.tar.gz"
+
+
+def _runtime_test_root() -> Path:
+    if os.environ.get("AERO_TEST_ROOT"):
+        default_root = (
+            Path(os.environ["AERO_TEST_ROOT"]).expanduser().resolve()
+            / "qemu-runtime-suite"
+        )
+    elif os.environ.get("XDG_DATA_HOME"):
+        default_root = (
+            Path(os.environ["XDG_DATA_HOME"]).expanduser().resolve()
+            / "aero/testing/qemu-runtime-suite"
+        )
+    else:
+        default_root = (
+            Path.home() / ".local/share/aero/testing/qemu-runtime-suite"
+        ).resolve()
+    return Path(
+        os.environ.get(
+            "AERO_QEMU_RUNTIME_ROOT",
+            str(default_root),
+        )
+    ).expanduser().resolve()
+
+
+def _is_legacy_evidence_path(path: Path) -> bool:
+    legacy_root = (Path.home() / "KiT-Testing").resolve()
+    return path == legacy_root or legacy_root in path.parents
+
+
+TEST_ROOT = _runtime_test_root()
+QEMU_TIMEOUT_SECONDS = 120
+POWER_ACTION_TIMEOUT_SECONDS = 30
+HOST_COMMAND_TIMEOUT_SECONDS = 60
+
+TESTS = [
+    ("system_identity", "Velocity identity, hostname, and runtime commands"),
+    ("hardware_inventory", "Read-only PCI, USB, and driver inventory"),
+    ("persistent_root", "Initramfs module loading and persistent-root handoff"),
+    ("cpu_smp", "CPU detection and SMP"),
+    ("memory", "RAM detection and memory management"),
+    ("shutdown_availability", "Shutdown and reboot control availability"),
+    ("guest_shutdown", "Actual guest shutdown execution"),
+    ("guest_reboot", "Actual guest reboot execution"),
+    ("virtio_blk", "VirtIO block detection and module load/unload"),
+    ("storage_ext2", "Disposable storage format/mount/write/read"),
+    ("network", "VirtIO network initialization and connectivity"),
+    ("graphics", "Virtual display and DRM/framebuffer"),
+    ("module_dependencies", "Kernel module dependency/load/unload"),
+    ("filesystem_registration", "Supported filesystem registration"),
+    ("filesystem_vfat", "VFAT format/mount/write/read"),
+    ("filesystem_btrfs", "Btrfs mount/write/read"),
+    ("filesystem_xfs_mount", "XFS mount operation"),
+    ("filesystem_f2fs_mount", "F2FS mount operation"),
+    ("stability", "Kernel log stability and driver diagnostics"),
+]
+TEST_IDS = frozenset(test_id for test_id, _ in TESTS)
+TEST_STATUSES = frozenset({"PASS", "FAIL", "SKIPPED"})
+
+
+class SuiteError(RuntimeError):
+    pass
+
+
+def run_checked(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    log: Path | None = None,
+) -> None:
+    try:
+        if log is None:
+            completed = subprocess.run(
+                command,
+                cwd=cwd,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=HOST_COMMAND_TIMEOUT_SECONDS,
+            )
+            output = completed.stdout + completed.stderr
+        else:
+            with log.open("w", encoding="utf-8") as stream:
+                completed = subprocess.run(
+                    command,
+                    cwd=cwd,
+                    check=False,
+                    text=True,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    timeout=HOST_COMMAND_TIMEOUT_SECONDS,
+                )
+            output = log.read_text(encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired as error:
+        raise SuiteError(
+            f"{' '.join(command)} exceeded {HOST_COMMAND_TIMEOUT_SECONDS}s"
+        ) from error
+    if completed.returncode:
+        raise SuiteError(f"{' '.join(command)} failed ({completed.returncode}):\n{output[-4000:]}")
+
+
+def member_data(archive: tarfile.TarFile, name: str, manifest: dict[str, str]) -> bytes:
+    try:
+        member = archive.getmember(name)
+    except KeyError as error:
+        raise SuiteError(f"Artifact is missing {name}") from error
+    if not member.isfile():
+        raise SuiteError(f"Artifact member is not a regular file: {name}")
+    stream = archive.extractfile(member)
+    if stream is None:
+        raise SuiteError(f"Could not read artifact member {name}")
+    data = stream.read()
+    expected = manifest.get(normalize_archive_path(name))
+    if not expected:
+        raise SuiteError(f"Artifact manifest has no SHA-256 entry for {name}")
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise SuiteError(f"SHA-256 mismatch for artifact member {name}")
+    return data
+
+
+def resolve_metadata_member(
+    manifest: dict[str, str], aero_path: str, description: str
+) -> str:
+    normalized = normalize_archive_path(aero_path)
+    if normalized in manifest:
+        return f"./{normalized}"
+    raise SuiteError(f"Artifact is missing {description} metadata: {normalized}")
+
+
+def resolve_boot_member(
+    manifest: dict[str, str],
+    build_info: str,
+    metadata_key: str,
+    aero_path: str,
+    description: str,
+) -> str:
+    expected_path = normalize_archive_path(aero_path)
+    recorded_values = re.findall(
+        rf"^{re.escape(metadata_key)}=(.*)$", build_info, re.MULTILINE
+    )
+    if len(recorded_values) > 1:
+        raise SuiteError(f"Artifact has duplicate {metadata_key} metadata")
+    if recorded_values:
+        try:
+            recorded_path = normalize_archive_path(recorded_values[0])
+        except ValueError as error:
+            raise SuiteError(f"Artifact has unsafe {metadata_key} metadata") from error
+        if recorded_path != expected_path:
+            raise SuiteError(f"Artifact has unsupported {metadata_key}: {recorded_path}")
+        if recorded_path not in manifest:
+            raise SuiteError(
+                f"Artifact is missing its declared {description} member: {recorded_path}"
+            )
+        return f"./{recorded_path}"
+
+    if expected_path in manifest:
+        return f"./{expected_path}"
+    raise SuiteError(f"Artifact is missing {description} member: {expected_path}")
+
+
+def parse_manifest(data: bytes) -> dict[str, str]:
+    try:
+        return parse_checksum_manifest(data)
+    except (UnicodeDecodeError, ValueError) as error:
+        raise SuiteError(f"Artifact SHA256SUMS is invalid: {error}") from error
+
+
+def validate_artifact_archive(
+    archive: tarfile.TarFile,
+) -> dict[str, str]:
+    try:
+        members = validate_tar_members(archive)
+    except ValueError as error:
+        raise SuiteError(f"Unsafe artifact archive: {error}") from error
+    manifest_member = members.get("SHA256SUMS")
+    if manifest_member is None or not manifest_member.isfile():
+        raise SuiteError("Artifact SHA256SUMS is missing or not a regular file")
+    manifest_stream = archive.extractfile(manifest_member)
+    if manifest_stream is None:
+        raise SuiteError("Could not read artifact SHA256SUMS")
+    manifest = parse_manifest(manifest_stream.read())
+    regular_paths = {
+        path
+        for path, member in members.items()
+        if member.isfile() and path != "SHA256SUMS"
+    }
+    if set(manifest) != regular_paths:
+        missing = sorted(regular_paths - set(manifest))
+        extra = sorted(set(manifest) - regular_paths)
+        raise SuiteError(
+            f"SHA256SUMS coverage mismatch (missing={missing}, extra={extra})"
+        )
+    for path in sorted(regular_paths):
+        stream = archive.extractfile(members[path])
+        if stream is None:
+            raise SuiteError(f"Could not read artifact member {path}")
+        digest = hashlib.sha256()
+        with stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != manifest[path]:
+            raise SuiteError(f"SHA-256 mismatch for artifact member {path}")
+    return manifest
+
+
+def _safe_cpio_path(value: str, *, allow_root: bool = False) -> str:
+    if not value or "\0" in value or "\\" in value or value.startswith("/"):
+        raise SuiteError(f"unsafe initramfs path: {value!r}")
+    if value.endswith("/"):
+        value = value[:-1]
+    if value in ("", "."):
+        if allow_root:
+            return ""
+        raise SuiteError(f"empty initramfs path: {value!r}")
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise SuiteError(f"unsafe initramfs path: {value!r}")
+    return PurePosixPath(*parts).as_posix()
+
+
+def validate_newc_archive(data: bytes) -> None:
+    position = 0
+    seen: dict[str, int] = {}
+    symlinks: set[str] = set()
+    trailer_seen = False
+    while position + 110 <= len(data):
+        header = data[position : position + 110]
+        if header[:6] not in (b"070701", b"070702"):
+            raise SuiteError(f"invalid newc header at byte {position}")
+        try:
+            fields = [
+                int(header[6 + field * 8 : 14 + field * 8], 16)
+                for field in range(13)
+            ]
+        except ValueError as error:
+            raise SuiteError(f"invalid newc header at byte {position}") from error
+        mode, link_count, file_size, name_size = fields[1], fields[4], fields[6], fields[11]
+        name_start = position + 110
+        name_end = name_start + name_size
+        if name_size < 1 or name_end > len(data):
+            raise SuiteError("truncated newc pathname")
+        raw_name = data[name_start : name_end - 1]
+        if data[name_end - 1 : name_end] != b"\0":
+            raise SuiteError("newc pathname is not NUL terminated")
+        try:
+            name = raw_name.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise SuiteError("newc pathname is not UTF-8") from error
+        path = _safe_cpio_path(name, allow_root=True)
+        data_start = (name_end + 3) & ~3
+        data_end = data_start + file_size
+        if data_end > len(data):
+            raise SuiteError(f"truncated newc payload for {name!r}")
+        file_type = mode & 0o170000
+        if name == "TRAILER!!!":
+            trailer_seen = True
+            position = (data_end + 3) & ~3
+            break
+        if not path:
+            if file_type != 0o040000:
+                raise SuiteError("initramfs root entry is not a directory")
+        else:
+            if path in seen:
+                raise SuiteError(f"duplicate initramfs path: {path}")
+            parts = path.split("/")
+            for index in range(1, len(parts)):
+                parent = "/".join(parts[:index])
+                if parent in symlinks or (
+                    parent in seen and seen[parent] != 0o040000
+                ):
+                    raise SuiteError(
+                        f"initramfs member is nested beneath a non-directory: {path}"
+                    )
+            if file_type not in (0o040000, 0o100000, 0o120000):
+                raise SuiteError(f"unsupported special initramfs entry: {path}")
+            if file_type == 0o100000 and link_count > 1:
+                raise SuiteError(f"hard-linked initramfs file is not allowed: {path}")
+            if file_type == 0o120000:
+                target_bytes = data[data_start:data_end]
+                try:
+                    target = target_bytes.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    raise SuiteError(f"invalid symlink target for {path}") from error
+                if not target or target.startswith("/") or "\\" in target or "\0" in target:
+                    raise SuiteError(f"unsafe initramfs symlink target for {path}")
+                resolved = list(PurePosixPath(path).parent.parts)
+                for component in target.split("/"):
+                    if component in ("", "."):
+                        continue
+                    if component == "..":
+                        if not resolved:
+                            raise SuiteError(f"escaping initramfs symlink: {path}")
+                        resolved.pop()
+                    else:
+                        resolved.append(component)
+                symlinks.add(path)
+            seen[path] = file_type
+        position = (data_end + 3) & ~3
+    if not trailer_seen:
+        raise SuiteError("newc archive has no TRAILER!!! entry")
+    if any(data[position:]):
+        raise SuiteError("newc archive contains non-padding data after its trailer")
+
+
+def verify_to_file(archive: tarfile.TarFile, member_name: str, target: Path, manifest: dict[str, str]) -> None:
+    data = member_data(archive, member_name, manifest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+
+
+def stage_modules(
+    archive: tarfile.TarFile,
+    release: str,
+    modules_dep_data: bytes,
+    manifest: dict[str, str],
+    rootfs: Path,
+) -> int:
+    prefix = f"modules/{release}/"
+    module_paths: dict[str, tarfile.TarInfo] = {}
+    for member in archive.getmembers():
+        try:
+            archive_path = normalize_archive_path(
+                member.name, allow_root=member.isdir()
+            )
+        except ValueError as error:
+            raise SuiteError(f"Unsafe module archive path: {error}") from error
+        if not member.isfile() or not archive_path.startswith(prefix):
+            continue
+        relative = archive_path[len(prefix) :]
+        if not relative.endswith((".ko.zst", ".ko.xz", ".ko")):
+            continue
+        if not is_module_path(relative):
+            raise SuiteError(f"Invalid module path in artifact: {relative!r}")
+        if relative in module_paths:
+            raise SuiteError(f"Duplicate module path in artifact: {relative}")
+        module_paths[relative] = member
+
+    dependencies: dict[str, list[str]] = {}
+    try:
+        dep_lines = modules_dep_data.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise SuiteError("Artifact modules.dep is not UTF-8") from error
+    for line_number, line in enumerate(dep_lines, start=1):
+        if not line:
+            continue
+        if line.count(":") != 1:
+            raise SuiteError(f"Malformed modules.dep line {line_number}")
+        raw_path, raw_dependencies = line.split(":", 1)
+        path = raw_path.strip()
+        if not is_module_path(path):
+            raise SuiteError(
+                f"Unsafe module path in modules.dep line {line_number}: {path!r}"
+            )
+        if path in dependencies:
+            raise SuiteError(f"Duplicate modules.dep entry for {path}")
+        dependency_paths = raw_dependencies.split()
+        for dependency in dependency_paths:
+            if not is_module_path(dependency):
+                raise SuiteError(
+                    "Unsafe dependency path in modules.dep "
+                    f"line {line_number}: {dependency!r}"
+                )
+        dependencies[path] = dependency_paths
+
+    targets = (
+        "virtio_blk",
+        "btrfs",
+        "xfs",
+        "f2fs",
+        "vfat",
+        "msdos",
+        "blake2b_generic",
+        "xxhash_generic",
+        "crc32c_cryptoapi",
+    )
+    builtin_data = member_data(archive, f"./{prefix}modules.builtin", manifest)
+    alias_data = member_data(archive, f"./{prefix}modules.alias", manifest)
+    softdep_data = member_data(archive, f"./{prefix}modules.softdep", manifest)
+    try:
+        selected = select_module_paths(
+            module_paths,
+            modules_dep_data,
+            targets,
+            builtin_data=builtin_data,
+            alias_data=alias_data,
+            softdep_data=softdep_data,
+        )
+    except ModuleStagingError as error:
+        raise SuiteError(f"Could not resolve module dependency closure: {error}") from error
+
+    rootfs_real = rootfs.resolve(strict=True)
+    module_root = rootfs / "lib/modules" / release
+    cursor = rootfs
+    for component in ("lib", "modules", release):
+        cursor = cursor / component
+        if cursor.is_symlink():
+            raise SuiteError(f"Refusing to stage modules through symlink: {cursor}")
+    module_root.mkdir(parents=True, exist_ok=True)
+    module_root_real = module_root.resolve(strict=True)
+    try:
+        module_root_real.relative_to(rootfs_real)
+    except ValueError as error:
+        raise SuiteError("Module staging directory escapes the test rootfs") from error
+
+    dep_lines: list[str] = []
+    zstd = shutil.which("zstd")
+
+    for path in sorted(selected):
+        member = module_paths[path]
+        artifact_name = f"./{prefix}{path}"
+        payload = member_data(archive, artifact_name, manifest)
+        relative = path
+        if path.endswith(".ko.zst"):
+            if not zstd:
+                raise SuiteError("Host zstd is required to stage compressed kernel modules")
+            result = subprocess.run(
+                [zstd, "-q", "-d", "-c"],
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if result.returncode:
+                raise SuiteError(f"Could not decompress {artifact_name}: {result.stderr.decode(errors='replace')}")
+            payload = result.stdout
+            relative = path[: -len(".zst")]
+        elif path.endswith(".ko.xz"):
+            raise SuiteError(f"Unsupported compressed module format in dependency set: {artifact_name}")
+
+        destination = module_root / relative
+        parent = module_root
+        for component in Path(relative).parts[:-1]:
+            parent = parent / component
+            if parent.is_symlink():
+                raise SuiteError(f"Refusing to stage modules through symlink: {parent}")
+            parent.mkdir(exist_ok=True)
+            try:
+                parent.resolve(strict=True).relative_to(module_root_real)
+            except ValueError as error:
+                raise SuiteError(
+                    f"Module destination escapes staging root: {relative}"
+                ) from error
+        if destination.is_symlink():
+            raise SuiteError(f"Refusing to stage through module symlink: {relative}")
+        if destination.exists():
+            if not destination.is_file() or destination.read_bytes() != payload:
+                raise SuiteError(f"Existing staged module differs from artifact: {relative}")
+        else:
+            with destination.open("xb") as stream:
+                stream.write(payload)
+
+    for path in sorted(selected):
+        installed_path = path[: -len(".zst")] if path.endswith(".ko.zst") else path
+        installed_dependencies = [
+            dependency[: -len(".zst")] if dependency.endswith(".ko.zst") else dependency
+            for dependency in dependencies.get(path, [])
+        ]
+        dep_lines.append(f"{installed_path}: {' '.join(installed_dependencies)}".rstrip())
+
+    metadata_files = {
+        "modules.dep": ("\n".join(dep_lines) + "\n").encode("utf-8"),
+        "modules.builtin": builtin_data,
+        "modules.alias": alias_data,
+        "modules.softdep": softdep_data,
+    }
+    for name, metadata in metadata_files.items():
+        destination = module_root / name
+        if destination.is_symlink():
+            raise SuiteError(f"Refusing to stage through module metadata symlink: {name}")
+        with destination.open("wb") as stream:
+            stream.write(metadata)
+    return len(selected)
+
+
+def unpack_initramfs(image: Path, rootfs: Path) -> None:
+    rootfs.mkdir(parents=True, exist_ok=False)
+    decompressed = subprocess.run(
+        ["gzip", "-dc", str(image)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if decompressed.returncode:
+        raise SuiteError(f"Could not decompress initramfs: {decompressed.stderr.decode(errors='replace')}")
+    validate_newc_archive(decompressed.stdout)
+    extracted = subprocess.run(
+        ["cpio", "--extract", "--make-directories", "--unconditional", "--no-absolute-filenames"],
+        cwd=rootfs,
+        input=decompressed.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if extracted.returncode:
+        raise SuiteError(f"Could not unpack initramfs: {extracted.stderr.decode(errors='replace')}")
+
+
+def pack_initramfs(rootfs: Path, output: Path) -> None:
+    listing = subprocess.run(
+        ["sh", "-c", "find . -print0 | LC_ALL=C sort -z"],
+        cwd=rootfs,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if listing.returncode:
+        raise SuiteError(f"Could not enumerate test initramfs: {listing.stderr.decode(errors='replace')}")
+    cpio = subprocess.run(
+        [
+            "cpio",
+            "--null",
+            "--create",
+            "--format=newc",
+            "--reproducible",
+            "--owner=0:0",
+        ],
+        cwd=rootfs,
+        input=listing.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if cpio.returncode:
+        raise SuiteError(f"Could not repack test initramfs: {cpio.stderr.decode(errors='replace')}")
+    compressed = subprocess.run(
+        ["gzip", "-1", "-n"],
+        input=cpio.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if compressed.returncode:
+        raise SuiteError(f"Could not compress test initramfs: {compressed.stderr.decode(errors='replace')}")
+    output.write_bytes(compressed.stdout)
+
+
+def parse_serial(serial_path: Path, logs_dir: Path) -> tuple[dict[str, tuple[str, str]], bool]:
+    lines = serial_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    results: dict[str, tuple[str, str]] = {}
+    current_test: str | None = None
+    test_lines: list[str] = []
+    complete = False
+
+    def save_segment(test_id: str, segment: list[str]) -> None:
+        if test_id not in TEST_IDS:
+            raise SuiteError(f"Unknown guest test ID: {test_id!r}")
+        (logs_dir / f"{test_id}.serial.log").write_text("\n".join(segment) + "\n", encoding="utf-8")
+
+    for line in lines:
+        if line.startswith("TEST_BEGIN|"):
+            if current_test is not None:
+                raise SuiteError(f"Guest began {line!r} before finishing {current_test!r}")
+            test_id = line[len("TEST_BEGIN|") :]
+            if test_id not in TEST_IDS or test_id in results:
+                raise SuiteError(f"Unknown or duplicate guest test ID: {test_id!r}")
+            current_test = test_id
+            test_lines = [line]
+            continue
+        if current_test:
+            test_lines.append(line)
+        if line.startswith("TEST_RESULT|"):
+            parts = line.split("|", 3)
+            if len(parts) != 4:
+                raise SuiteError(f"Malformed guest test result: {line!r}")
+            test_id, status, reason = parts[1:]
+            if test_id not in TEST_IDS or status not in TEST_STATUSES:
+                raise SuiteError(f"Unknown guest test ID or status: {line!r}")
+            if current_test != test_id:
+                raise SuiteError(f"Guest result does not match the active test: {line!r}")
+            results[test_id] = (status, reason)
+            save_segment(test_id, test_lines)
+            current_test = None
+            test_lines = []
+        if line.startswith("QEMU_RUNTIME_SUITE_COMPLETE|"):
+            complete = line.endswith("|0")
+    if current_test:
+        save_segment(current_test, test_lines)
+    for test_id, _ in TESTS:
+        if test_id not in results and not (logs_dir / f"{test_id}.serial.log").exists():
+            (logs_dir / f"{test_id}.serial.log").write_text(
+                "No guest serial output was reported for this test.\n", encoding="utf-8"
+            )
+    return results, complete
+
+
+def write_summary(
+    summary_path: Path,
+    results: dict[str, tuple[str, str]],
+    qemu_complete: bool,
+    qemu_returncode: int | None,
+    suite_error: str | None,
+    artifact_path: Path,
+    artifact_sha256: str,
+    release: str,
+    artifact_members: tuple[str, str] | None = None,
+) -> bool:
+    final_results: list[tuple[str, str, str]] = []
+    for test_id, description in TESTS:
+        if test_id in results:
+            status, reason = results[test_id]
+        elif qemu_returncode is None and suite_error:
+            status, reason = "SKIPPED", f"Not started: {suite_error}"
+        else:
+            status, reason = "FAIL", "Guest did not report a result"
+        final_results.append((description, status, reason))
+
+    if qemu_complete and qemu_returncode == 0:
+        final_results.append(("QEMU guest suite completion", "PASS", "Guest reported completion and powered off"))
+    else:
+        reason = suite_error or f"Guest completion marker/clean QEMU exit missing (QEMU status: {qemu_returncode})"
+        final_results.append(("QEMU guest suite completion", "FAIL", reason))
+
+    if any(status == "FAIL" for _, status, _ in final_results):
+        overall_status = "FAIL"
+    elif any(status == "SKIPPED" for _, status, _ in final_results):
+        overall_status = "INCOMPLETE"
+    else:
+        overall_status = "PASS"
+    lines = [
+        "# Velocity QEMU Runtime Summary",
+        "",
+        f"Overall: {overall_status}",
+        f"Kernel release: {release or 'unknown'}",
+        f"Artifact: {artifact_path}",
+        f"Artifact SHA-256: {artifact_sha256}",
+        f"Kernel image member: {artifact_members[0] if artifact_members else 'unknown'}",
+        f"Initramfs member: {artifact_members[1] if artifact_members else 'unknown'}",
+        "",
+        "| Test | Result | Details |",
+        "|---|---|---|",
+    ]
+    for description, status, reason in final_results:
+        safe_reason = reason.replace("|", "/").replace("\n", " ")
+        lines.append(f"| {description} | {status} | {safe_reason} |")
+    if suite_error:
+        lines.extend(["", f"Suite setup/runtime error: {suite_error}"])
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return overall_status == "PASS"
+
+
+def create_run_directory(test_root: Path) -> Path:
+    test_root.mkdir(parents=True, exist_ok=True)
+    prefix = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-"
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=test_root))
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run_guest_power_action(
+    test_id: str,
+    action: str,
+    shutdown_option: str,
+    kernel_path: Path,
+    rootfs: Path,
+    work_dir: Path,
+    logs_dir: Path,
+    env: dict[str, str],
+    qemu: str,
+    accelerator: str,
+    cpu: str,
+) -> tuple[str, str]:
+    init_path = rootfs / "qemu-runtime-power-action-init"
+    action_script_path = rootfs / "etc/qemu-runtime-power-action"
+    action_script_path.parent.mkdir(parents=True, exist_ok=True)
+    action_script = f"""#!/bin/sh
+echo "AERO_POWER_ACTION_BEGIN|{action}"
+/sbin/shutdown {shutdown_option} now
+status=$?
+echo "AERO_POWER_ACTION_RETURNED|{action}|$status"
+while :; do
+    sleep 1
+done
+"""
+    action_script_path.write_text(action_script, encoding="utf-8")
+    os.chmod(action_script_path, 0o755)
+    (rootfs / "etc/inittab").write_text(
+        "::once:/etc/qemu-runtime-power-action\n"
+        "::shutdown:/bin/umount -a -r\n",
+        encoding="utf-8",
+    )
+    init_script = f"""#!/bin/sh
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+exec >/dev/console 2>&1
+exec /bin/busybox init
+"""
+    init_path.write_text(init_script, encoding="utf-8")
+    os.chmod(init_path, 0o755)
+    initramfs_path = work_dir / f"initramfs-{test_id}.img"
+    pack_initramfs(rootfs, initramfs_path)
+
+    serial_path = logs_dir / f"{test_id}.qemu-serial.log"
+    result_log_path = logs_dir / f"{test_id}.serial.log"
+    host_log = logs_dir / f"{test_id}.host.log"
+    command = [
+        qemu,
+        "-machine", "q35",
+        "-accel", accelerator,
+        "-cpu", cpu,
+        "-smp", "2",
+        "-m", "512",
+        "-display", "none",
+        "-monitor", "none",
+        "-serial", f"file:{serial_path}",
+        "-no-reboot",
+        "-kernel", str(kernel_path),
+        "-initrd", str(initramfs_path),
+        "-append", "console=ttyS0,115200 earlyprintk=serial rdinit=/qemu-runtime-power-action-init loglevel=4",
+    ]
+    (logs_dir / f"{test_id}-command.txt").write_text(
+        " ".join(command) + "\n", encoding="utf-8"
+    )
+    timeout_detail = ""
+    try:
+        with host_log.open("w", encoding="utf-8") as stream:
+            completed = subprocess.run(
+                command,
+                env=env,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                timeout=POWER_ACTION_TIMEOUT_SECONDS,
+                check=False,
+            )
+        returncode = completed.returncode
+    except subprocess.TimeoutExpired:
+        returncode = 124
+        timeout_detail = (
+            f"QEMU did not exit within {POWER_ACTION_TIMEOUT_SECONDS}s"
+        )
+
+    serial_output = (
+        serial_path.read_text(encoding="utf-8", errors="replace")
+        if serial_path.exists()
+        else ""
+    )
+    marker = f"AERO_POWER_ACTION_BEGIN|{action}"
+    completion_marker = (
+        "reboot: Power down"
+        if action == "shutdown"
+        else "reboot: Restarting system"
+    )
+    panic_line = next(
+        (line for line in serial_output.splitlines() if "Kernel panic" in line),
+        None,
+    )
+    if panic_line:
+        status, reason = "FAIL", f"Guest kernel panic: {panic_line.strip()}"
+    elif timeout_detail:
+        if marker in serial_output:
+            timeout_detail += "; guest action started but QEMU remained running"
+        else:
+            timeout_detail += "; guest action marker was not observed"
+        status, reason = "FAIL", timeout_detail
+    elif returncode != 0:
+        status, reason = "FAIL", f"QEMU exited with status {returncode}"
+    elif marker not in serial_output:
+        status, reason = "FAIL", "Guest power action marker was not observed"
+    elif completion_marker not in serial_output:
+        status, reason = "FAIL", "Kernel power-action completion marker was not observed"
+    else:
+        status, reason = "PASS", f"Kernel confirmed guest power action (-{shutdown_option[1:]})"
+
+    with result_log_path.open("w", encoding="utf-8") as stream:
+        if serial_output and not serial_output.endswith("\n"):
+            stream.write("\n")
+        stream.write(f"TEST_RESULT|{test_id}|{status}|{reason}\n")
+    return status, reason
+
+
+def run_persistent_root_test(
+    kernel_path: Path,
+    initramfs_root: Path,
+    release: str,
+    work_dir: Path,
+    disks_dir: Path,
+    logs_dir: Path,
+    env: dict[str, str],
+    qemu: str,
+    accelerator: str,
+    cpu: str,
+) -> tuple[str, str]:
+    required_tools = ("qemu-img", "mkfs.ext4", "blkid")
+    missing_tools = [name for name in required_tools if shutil.which(name) is None]
+    if missing_tools:
+        reason = "Required host tool(s) unavailable: " + ", ".join(missing_tools)
+        (logs_dir / "persistent_root.serial.log").write_text(
+            f"TEST_RESULT|persistent_root|SKIPPED|{reason}\n", encoding="utf-8"
+        )
+        return "SKIPPED", reason
+
+    busybox_source = initramfs_root / "bin/busybox"
+    if not busybox_source.is_file() or busybox_source.is_symlink():
+        raise SuiteError("Initramfs BusyBox is missing or not a regular file")
+    persistent_root = work_dir / "persistent-root"
+    persistent_root.mkdir()
+    for directory in ("bin", "dev", "etc", "proc", "sbin", "sys"):
+        (persistent_root / directory).mkdir()
+    shutil.copy2(busybox_source, persistent_root / "bin/busybox")
+    for applet in ("sh", "cat", "uname", "mount", "poweroff"):
+        (persistent_root / "bin" / applet).symlink_to("busybox")
+    root_marker = "velocity-persistent-root-init-ran"
+    (persistent_root / "etc/velocity-root-marker").write_text(
+        root_marker + "\n", encoding="ascii"
+    )
+    persistent_init = f"""#!/bin/sh
+set -eu
+expected_release={release}
+if [ "$$" -ne 1 ]; then
+    echo "PERSISTENT_ROOT_FAIL|not-pid1|$$"
+    exit 1
+fi
+if [ "$(uname -r)" != "$expected_release" ]; then
+    echo "PERSISTENT_ROOT_FAIL|kernel-release|$(uname -r)"
+    exit 1
+fi
+if [ ! -r /proc/1/status ] || [ ! -d /sys/class/block/vda ] || [ ! -c /dev/console ]; then
+    echo "PERSISTENT_ROOT_FAIL|virtual-filesystems"
+    exit 1
+fi
+mounts="$(/bin/busybox mount)"
+case "$mounts" in
+    *" on / type ext4 "*) ;;
+    *)
+        echo "PERSISTENT_ROOT_FAIL|root-filesystem"
+        echo "$mounts"
+        exit 1
+        ;;
+esac
+marker="$(cat /etc/velocity-root-marker)"
+if [ "$marker" != "{root_marker}" ]; then
+    echo "PERSISTENT_ROOT_FAIL|root-marker|$marker"
+    exit 1
+fi
+echo "PERSISTENT_ROOT_PASS|$expected_release|$marker"
+/bin/busybox poweroff -f
+"""
+    init_path = persistent_root / "sbin/init"
+    init_path.write_text(persistent_init, encoding="utf-8")
+    os.chmod(init_path, 0o755)
+    disk = disks_dir / "persistent-root.raw"
+    run_checked(
+        ["qemu-img", "create", "-f", "raw", str(disk), "128M"],
+        log=logs_dir / "persistent-root-disk-create.log",
+    )
+    run_checked(
+        ["mkfs.ext4", "-F", "-L", "AEROROOT", "-d", str(persistent_root), str(disk)],
+        log=logs_dir / "persistent-root-mkfs.log",
+    )
+    uuid_result = subprocess.run(
+        ["blkid", "-s", "UUID", "-o", "value", str(disk)],
+        capture_output=True,
+        text=True,
+        timeout=HOST_COMMAND_TIMEOUT_SECONDS,
+        check=False,
+    )
+    root_uuid = uuid_result.stdout.strip()
+    if uuid_result.returncode or re.fullmatch(r"[A-Fa-f0-9-]{36}", root_uuid) is None:
+        raise SuiteError(
+            "Could not read a valid ext4 UUID from the disposable persistent-root disk: "
+            f"{uuid_result.stderr.strip() or root_uuid!r}"
+        )
+
+    (initramfs_root / "init").write_bytes(
+        (PROJECT_DIR / "rootfs/init").read_bytes()
+    )
+    os.chmod(initramfs_root / "init", 0o755)
+    (initramfs_root / "etc/velocity-console-mode").write_text(
+        "release\n", encoding="ascii"
+    )
+    (initramfs_root / "etc/velocity-early-modules").write_text(
+        "virtio_blk\n", encoding="ascii"
+    )
+    initramfs_path = work_dir / "initramfs-persistent-root.img"
+    pack_initramfs(initramfs_root, initramfs_path)
+
+    serial_path = logs_dir / "persistent_root.qemu-serial.log"
+    host_log_path = logs_dir / "persistent_root.host.log"
+    command = [
+        qemu,
+        "-machine", "q35",
+        "-accel", accelerator,
+        "-cpu", cpu,
+        "-smp", "2",
+        "-m", "512",
+        "-display", "none",
+        "-monitor", "none",
+        "-serial", f"file:{serial_path}",
+        "-no-reboot",
+        "-kernel", str(kernel_path),
+        "-initrd", str(initramfs_path),
+        "-append",
+        (
+            "console=ttyS0,115200 earlyprintk=serial rdinit=/init "
+            f"root=UUID={root_uuid} rootfstype=ext4 rootwait=20 panic=1 loglevel=4"
+        ),
+        "-drive", f"if=none,id=persistent,format=raw,file={disk}",
+        "-device", "virtio-blk-pci,drive=persistent",
+    ]
+    (logs_dir / "persistent_root-command.txt").write_text(
+        " ".join(command) + "\n", encoding="utf-8"
+    )
+    timeout_detail = ""
+    try:
+        with host_log_path.open("w", encoding="utf-8") as stream:
+            completed = subprocess.run(
+                command,
+                env=env,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                timeout=QEMU_TIMEOUT_SECONDS,
+                check=False,
+            )
+        returncode = completed.returncode
+    except subprocess.TimeoutExpired:
+        returncode = 124
+        timeout_detail = f"QEMU exceeded {QEMU_TIMEOUT_SECONDS}s"
+
+    serial_output = (
+        serial_path.read_text(encoding="utf-8", errors="replace")
+        if serial_path.exists()
+        else ""
+    )
+    pass_marker = f"PERSISTENT_ROOT_PASS|{release}|{root_marker}"
+    if timeout_detail:
+        status, reason = "FAIL", timeout_detail
+    elif returncode != 0:
+        status, reason = "FAIL", f"QEMU exited with status {returncode}"
+    elif pass_marker not in serial_output:
+        status, reason = "FAIL", "Persistent-root PID 1 success marker was not observed"
+    elif "Power down" not in serial_output:
+        status, reason = "FAIL", "Persistent-root guest did not shut down cleanly"
+    else:
+        status, reason = "PASS", "UUID root mounted, switched to persistent PID 1, and shut down"
+
+    result_log = logs_dir / "persistent_root.serial.log"
+    result_log.write_text(
+        "TEST_BEGIN|persistent_root\n"
+        + serial_output
+        + ("" if serial_output.endswith("\n") else "\n")
+        + f"TEST_RESULT|persistent_root|{status}|{reason}\n",
+        encoding="utf-8",
+    )
+    return status, reason
+
+
+def main() -> int:
+    if len(sys.argv) > 2:
+        print(f"Usage: {Path(sys.argv[0]).name} [kernel-artifact.tar.gz]", file=sys.stderr)
+        return 2
+    if _is_legacy_evidence_path(TEST_ROOT):
+        print(
+            f"ERROR: refusing to write Aero QEMU evidence inside the legacy KiT-Testing tree: {TEST_ROOT}",
+            file=sys.stderr,
+        )
+        return 1
+    artifact = (
+        Path(sys.argv[1]).expanduser().resolve()
+        if len(sys.argv) == 2
+        else AERO_ARTIFACT.resolve()
+    )
+    if not artifact.is_file():
+        print(f"ERROR: artifact not found: {artifact}", file=sys.stderr)
+        return 1
+
+    try:
+        run_dir = create_run_directory(TEST_ROOT)
+    except OSError as error:
+        print(f"ERROR: could not create a unique QEMU run directory: {error}", file=sys.stderr)
+        return 1
+    work_dir = run_dir / "work"
+    logs_dir = run_dir / "logs"
+    disks_dir = run_dir / "disks"
+    tmp_dir = run_dir / "tmp"
+    for directory in (work_dir, logs_dir, disks_dir, tmp_dir):
+        directory.mkdir()
+    for test_id, _ in TESTS:
+        (logs_dir / f"{test_id}.serial.log").write_text(
+            "Test did not start because QEMU setup has not completed.\n",
+            encoding="utf-8",
+        )
+
+    env = os.environ.copy()
+    env["TMPDIR"] = str(tmp_dir)
+    serial_path = logs_dir / "serial.log"
+    host_log = logs_dir / "qemu-host.log"
+    summary_path = run_dir / "summary.md"
+    results: dict[str, tuple[str, str]] = {}
+    qemu_returncode: int | None = None
+    qemu_complete = False
+    suite_error: str | None = None
+    artifact_sha256 = sha256_file(artifact)
+    release = ""
+    artifact_members: tuple[str, str] | None = None
+
+    try:
+        for tool in ("qemu-system-x86_64", "qemu-img", "cpio", "gzip", "find"):
+            if shutil.which(tool) is None:
+                raise SuiteError(f"Required host tool is unavailable: {tool}")
+
+        with tarfile.open(artifact, mode="r:gz") as archive:
+            manifest = validate_artifact_archive(archive)
+
+            info_member = resolve_metadata_member(
+                manifest,
+                "aero-build-info.txt",
+                "build information",
+            )
+            release_member = resolve_metadata_member(
+                manifest,
+                "boot/aero-kernel-release.txt",
+                "kernel release",
+            )
+            info = member_data(archive, info_member, manifest).decode("utf-8")
+            release_data = member_data(archive, release_member, manifest).decode("ascii").strip()
+            release_match = re.search(r"^kernel_release=(.+)$", info, re.MULTILINE)
+            if not release_match or release_match.group(1) != release_data:
+                raise SuiteError("Artifact kernel release metadata is inconsistent")
+            if not re.fullmatch(r"[A-Za-z0-9._+-]+", release_data):
+                raise SuiteError(f"Unexpected kernel release string: {release_data!r}")
+            if not release_data.endswith(("-Aero", "-Aero+")):
+                raise SuiteError(f"Kernel release does not have the Aero suffix: {release_data}")
+            release = release_data
+            kernel_member = resolve_boot_member(
+                manifest,
+                info,
+                "kernel_image_member",
+                f"boot/aero-vmlinuz-{release}",
+                "kernel image",
+            )
+            initramfs_member = resolve_boot_member(
+                manifest,
+                info,
+                "initramfs_member",
+                "boot/initramfs-velocity.img",
+                "initramfs",
+            )
+            artifact_members = (kernel_member, initramfs_member)
+
+            input_dir = work_dir / "artifact"
+            input_dir.mkdir(parents=True, exist_ok=True)
+            kernel_path = input_dir / f"aero-vmlinuz-{release}"
+            initramfs_path = input_dir / "initramfs-velocity.img"
+            verify_to_file(archive, kernel_member, kernel_path, manifest)
+            verify_to_file(archive, initramfs_member, initramfs_path, manifest)
+            config = member_data(archive, "./boot/.config", manifest).decode("utf-8", errors="replace")
+            if "CONFIG_VIRTIO_BLK=m" not in config:
+                raise SuiteError("Artifact does not configure VirtIO block as a loadable module")
+
+            modules_dep = member_data(archive, f"./modules/{release}/modules.dep", manifest)
+            rootfs = work_dir / "velocity-initramfs-root"
+            unpack_initramfs(initramfs_path, rootfs)
+            module_count = stage_modules(
+                archive, release, modules_dep, manifest, rootfs
+            )
+            (rootfs / "velocity-runtime-expected-release").write_text(
+                f"{release}\n", encoding="ascii"
+            )
+
+        filesystem_disks = [
+            ("btrfs", "btrfs.raw", "256M", "mkfs.btrfs", ["-f"]),
+            ("xfs", "xfs.raw", "512M", "mkfs.xfs", ["-f"]),
+            ("f2fs", "f2fs.raw", "512M", "mkfs.f2fs", ["-f"]),
+            ("vfat", "vfat.raw", "128M", None, []),
+        ]
+        prepared_filesystems: set[str] = set()
+        for filesystem, filename, size, formatter_name, formatter_args in filesystem_disks:
+            disk = disks_dir / filename
+            run_checked(
+                ["qemu-img", "create", "-f", "raw", str(disk), size],
+                log=logs_dir / f"disk-create-{filesystem}.log",
+            )
+            formatter = shutil.which(formatter_name) if formatter_name else None
+            if formatter:
+                run_checked(
+                    [formatter, *formatter_args, str(disk)],
+                    log=logs_dir / f"mkfs-{filesystem}.log",
+                )
+                prepared_filesystems.add(filesystem)
+
+        formats_dir = rootfs / "qemu-runtime-formats"
+        formats_dir.mkdir()
+        for filesystem in sorted(prepared_filesystems):
+            (formats_dir / filesystem).touch()
+
+        (rootfs / "qemu-runtime-tests.sh").write_bytes(
+            (PROJECT_DIR / "scripts/qemu-runtime-tests.sh").read_bytes()
+        )
+        os.chmod(rootfs / "qemu-runtime-tests.sh", 0o755)
+        init_script = """#!/bin/sh
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+mount -t devtmpfs devtmpfs /dev
+exec >/dev/console 2>&1
+echo "Aero Kernel QEMU runtime suite booting"
+mount -t proc proc /proc || echo "ERROR: could not mount proc"
+mount -t sysfs sysfs /sys || echo "ERROR: could not mount sysfs"
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp || echo "ERROR: could not mount tmpfs"
+/bin/sh /qemu-runtime-tests.sh
+suite_status=$?
+sync
+echo "QEMU_RUNTIME_SUITE_COMPLETE|$suite_status"
+/bin/busybox poweroff -f
+sleep 5
+exit "$suite_status"
+"""
+        init_path = rootfs / "qemu-runtime-init"
+        init_path.write_text(init_script, encoding="utf-8")
+        os.chmod(init_path, 0o755)
+        initrd_path = work_dir / "initramfs-velocity-qemu-runtime.img"
+        pack_initramfs(rootfs, initrd_path)
+
+        disk0 = disks_dir / "storage.raw"
+        run_checked(["qemu-img", "create", "-f", "raw", str(disk0), "128M"], log=logs_dir / "disk-create-storage.log")
+
+        qemu = shutil.which("qemu-system-x86_64")
+        assert qemu
+        kvm_available = os.access("/dev/kvm", os.R_OK | os.W_OK)
+        accelerator = "kvm" if kvm_available else "tcg,thread=multi"
+        cpu = "host" if kvm_available else "max"
+        command = [
+            qemu,
+            "-machine", "q35",
+            "-accel", accelerator,
+            "-cpu", cpu,
+            "-smp", "4",
+            "-m", "1024",
+            "-display", "none",
+            "-monitor", "none",
+            "-serial", f"file:{serial_path}",
+            "-no-reboot",
+            "-kernel", str(kernel_path),
+            "-initrd", str(initrd_path),
+            "-append", "console=ttyS0,115200 earlyprintk=serial rdinit=/qemu-runtime-init loglevel=4",
+            "-device", "virtio-vga",
+            "-netdev", "user,id=net0",
+            "-device", "virtio-net-pci,netdev=net0",
+            "-drive", f"if=none,id=disk0,format=raw,file={disk0}",
+            "-device", "virtio-blk-pci,drive=disk0",
+        ]
+        for index, (_, filename, _, _, _) in enumerate(filesystem_disks, start=1):
+            disk = disks_dir / filename
+            command.extend(
+                [
+                    "-drive", f"if=none,id=disk{index},format=raw,file={disk}",
+                    "-device", f"virtio-blk-pci,drive=disk{index}",
+                ]
+            )
+
+        (logs_dir / "qemu-command.txt").write_text(" ".join(command) + "\n", encoding="utf-8")
+        print(f"Artifact: {artifact}")
+        print(f"Kernel: {release}")
+        print(f"Staged test modules: {module_count}")
+        print(f"Acceleration: {accelerator}")
+        print(f"Run directory: {run_dir}")
+        with host_log.open("w", encoding="utf-8") as stream:
+            try:
+                completed = subprocess.run(
+                    command,
+                    env=env,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    timeout=QEMU_TIMEOUT_SECONDS,
+                    check=False,
+                )
+                qemu_returncode = completed.returncode
+            except subprocess.TimeoutExpired:
+                stream.write(f"\nQEMU exceeded {QEMU_TIMEOUT_SECONDS}s timeout and was terminated.\n")
+                qemu_returncode = 124
+
+        if serial_path.exists():
+            results, qemu_complete = parse_serial(serial_path, logs_dir)
+        if qemu_returncode != 0:
+            suite_error = f"QEMU exited with status {qemu_returncode}; see {host_log}"
+
+        try:
+            results["persistent_root"] = run_persistent_root_test(
+                kernel_path,
+                rootfs,
+                release,
+                work_dir,
+                disks_dir,
+                logs_dir,
+                env,
+                qemu,
+                accelerator,
+                cpu,
+            )
+        except (OSError, SuiteError, subprocess.SubprocessError, ValueError) as error:
+            reason = f"Could not run persistent-root boot test: {error}"
+            results["persistent_root"] = ("FAIL", reason)
+            (logs_dir / "persistent_root.serial.log").write_text(
+                f"TEST_RESULT|persistent_root|FAIL|{reason}\n", encoding="utf-8"
+            )
+
+        for test_id, action, shutdown_option in (
+            ("guest_shutdown", "shutdown", "-P"),
+            ("guest_reboot", "reboot", "-r"),
+        ):
+            try:
+                results[test_id] = run_guest_power_action(
+                    test_id,
+                    action,
+                    shutdown_option,
+                    kernel_path,
+                    rootfs,
+                    work_dir,
+                    logs_dir,
+                    env,
+                    qemu,
+                    accelerator,
+                    cpu,
+                )
+            except (OSError, SuiteError, subprocess.SubprocessError) as error:
+                reason = f"Could not run guest {action} test: {error}"
+                results[test_id] = ("FAIL", reason)
+                (logs_dir / f"{test_id}.serial.log").write_text(
+                    f"TEST_RESULT|{test_id}|FAIL|{reason}\n", encoding="utf-8"
+                )
+
+    except (OSError, tarfile.TarError, SuiteError, subprocess.SubprocessError) as error:
+        suite_error = str(error)
+        print(f"ERROR: {suite_error}", file=sys.stderr)
+
+    overall_pass = write_summary(
+        summary_path,
+        results,
+        qemu_complete,
+        qemu_returncode,
+        suite_error,
+        artifact,
+        artifact_sha256,
+        release,
+        artifact_members,
+    )
+    print(summary_path.read_text(encoding="utf-8"))
+    print(f"Logs: {logs_dir}")
+    print(f"Summary: {summary_path}")
+    return 0 if overall_pass else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

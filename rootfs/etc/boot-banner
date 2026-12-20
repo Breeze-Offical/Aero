@@ -1,0 +1,10 @@
+#!/bin/sh
+
+if [ -t 1 ]; then
+    clear
+    printf '\033[36mVelocity\033[0m\n'
+else
+    echo "Velocity"
+fi
+echo "Aero Kernel $(uname -r)"
+echo "Breeze"
